@@ -1,0 +1,104 @@
+name: Dependabot Patch Auto-merge
+
+on:
+  workflow_run:
+    workflows: [Lint Check, Deploy to GitHub Pages, Dependency Guard]
+    types: [completed]
+
+permissions: {}
+
+# Serialize repeat events for the same head. Strict branch protection also covers actors
+# outside this workflow; the production deployment requires the exact merged SHA.
+concurrency:
+  group: production-dependabot-merge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    if: >-
+      github.repository == 'nawoto/nawo.to' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/npm_and_yarn/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.policy.outputs.eligible }}
+    steps:
+      - name: Check out only trusted merge policy
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: scripts/dependency-guard/auto-merge.cjs
+      - name: Evaluate commit, dependencies, CI and strict rules read-only
+        id: policy
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const policy = require('./scripts/dependency-guard/auto-merge.cjs');
+            await policy.run({ github, context, core, apply: false });
+
+  merge:
+    needs: evaluate
+    if: needs.evaluate.outputs.eligible == 'true' && vars.NAWO_DEPENDABOT_AUTOMERGE == 'enabled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    outputs:
+      release-sha: ${{ steps.merge.outputs.release-sha }}
+    steps:
+      - name: Check out only trusted merge policy
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: scripts/dependency-guard/auto-merge.cjs
+      - name: Revalidate, then squash the exact tested revision
+        id: merge
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const policy = require('./scripts/dependency-guard/auto-merge.cjs');
+            await policy.run({ github, context, core, apply: true });
+
+  dispatch-deploy:
+    if: needs.merge.outputs.release-sha != ''
+    needs: merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch deployment for the verified main commit
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          RELEASE_SHA: ${{ needs.merge.outputs.release-sha }}
+        with:
+          script: |
+            const release_sha = process.env.RELEASE_SHA;
+            if (context.repo.owner !== 'nawoto' || context.repo.repo !== 'nawo.to' ||
+                context.ref !== 'refs/heads/main' || !/^[a-f0-9]{40}$/.test(release_sha)) {
+              core.setFailed('Unexpected repository, ref or deploy SHA');
+              return;
+            }
+            const {data} = await github.rest.git.getRef({...context.repo, ref: 'heads/main'});
+            if (data.object.sha !== release_sha) {
+              core.setFailed('Main moved; refuse to dispatch production deployment for a different SHA');
+              return;
+            }
+            await github.rest.actions.createWorkflowDispatch({
+              ...context.repo, workflow_id: 'deploy.yml', ref: 'main', inputs: {release_sha}
+            });

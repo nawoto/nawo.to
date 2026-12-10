@@ -5,33 +5,168 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Exact previously merged main commit to publish
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && github.ref || 'production-pages' }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  build:
+    name: build-and-deploy
+    if: >-
+      github.repository == 'nawoto/nawo.to' &&
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-
+    timeout-minutes: 12
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Pin requested release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED: ${{ inputs.release_sha }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ && "$EXPECTED" == "$GITHUB_SHA" ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
+          cache: npm
+      - run: npm ci
       - name: Build
         run: npm run build
         env:
-          WEBMENTION_TOKEN: ${{ secrets.WEBMENTION_TOKEN }}
-
-      - name: Deploy to GitHub Pages
-        if: github.ref == 'refs/heads/main'
-        uses: peaceiris/actions-gh-pages@v3
+          WEBMENTION_TOKEN: ${{ github.event_name != 'pull_request' && secrets.WEBMENTION_TOKEN || '' }}
+      - name: Prepare trusted boundary marker
+        if: github.event_name != 'pull_request'
+        run: node scripts/production-release/live.mjs prepare dist "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name != 'pull_request'
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./dist
+          name: pages-site-${{ github.sha }}
+          path: dist/
+          retention-days: 2
+          include-hidden-files: true
+
+  legacy-publish:
+    if: github.event_name != 'pull_request' && vars.FACTORY_MANAGED_PAGES != 'enabled'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pages-site-${{ github.sha }}
+          path: ${{ runner.temp }}/pages-site
+      - name: Reject a superseded release
+        run: |
+          current="$(git ls-remote origin refs/heads/main)"
+          [[ "${current%%$'\t'*}" == "$GITHUB_SHA" ]]
+      - name: Publish through the existing Pages branch integration
+        uses: peaceiris/actions-gh-pages@373f7f263a76c20808c831209c920827a82a2847 # v3
+        with:
+          github_token: ${{ github.token }}
+          publish_dir: ${{ runner.temp }}/pages-site
           force_orphan: true
+      - name: Record branch publication
+        run: bash scripts/production-release/event.sh published 1
+      - name: Check live routes and exact release marker
+        id: smoke
+        run: node scripts/production-release/live.mjs verify-release "$RUNNER_TEMP/pages-site" "$GITHUB_SHA"
+      - name: Record successful release
+        run: |
+          bash scripts/production-release/event.sh production_verified 1
+          echo 'Verified live home, About, sitemap, and exact release marker.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Record unresolved release
+        if: failure()
+        env:
+          SMOKE_STATUS: ${{ steps.smoke.outcome }}
+        run: |
+          if [[ "$SMOKE_STATUS" == failure ]]; then
+            bash scripts/production-release/event.sh detected 1
+          fi
+          bash scripts/production-release/event.sh unresolved 1
+          echo 'Automatic restoration is inactive in legacy mode; no second publication attempted.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save release evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pages-release-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pages-events.ndjson
+          retention-days: 30
+          if-no-files-found: ignore
+
+  managed-publish:
+    if: github.event_name != 'pull_request' && vars.FACTORY_MANAGED_PAGES == 'enabled'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pages-site-${{ github.sha }}
+          path: ${{ runner.temp }}/pages-site
+      - name: Confirm current production Pages settings (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/nawoto/nawo.to/pages | jq -e '
+            .cname == "nawo.to" and .source.branch == "gh-pages"
+            and .source.path == "/" and .build_type == "legacy"
+          ' >/dev/null
+      - name: Publish candidate tree with a branch lease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/production-release/pages.sh publish "$GITHUB_SHA" "$RUNNER_TEMP/pages-site"
+      - name: Check live routes and the exact release marker
+        id: smoke
+        continue-on-error: true
+        run: node scripts/production-release/live.mjs verify-release "$RUNNER_TEMP/pages-site" "$GITHUB_SHA"
+      - name: Record successful release
+        if: steps.smoke.outcome == 'success'
+        run: |
+          bash scripts/production-release/event.sh production_verified 1
+          echo 'Verified live home, About, sitemap, and exact release marker.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Recover the previous live tree once
+        if: steps.smoke.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/production-release/event.sh detected 1
+          bash scripts/production-release/pages.sh recover "$GITHUB_SHA" "$RUNNER_TEMP/pages-site"
+      - name: Record unresolved release
+        if: failure()
+        run: bash scripts/production-release/event.sh unresolved 1
+      - name: Save release evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pages-release-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pages-events.ndjson
+          retention-days: 30
+          if-no-files-found: ignore
