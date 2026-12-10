@@ -1,0 +1,77 @@
+name: Dependency Guard
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      TZ: Asia/Tokyo
+      HUSKY: "0"
+    steps:
+      - name: Check out candidate merge
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether comparison is needed
+        id: scope
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/nawo-changed"
+          if grep -Eq '^(package(-lock)?\.json|\.github/workflows/dependency-guard\.yml|scripts/dependency-guard/.*)$' "$RUNNER_TEMP/nawo-changed"; then
+            printf 'needed=true\n' >> "$GITHUB_OUTPUT"
+            printf 'baseline=%s\n' "$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+          else
+            printf 'needed=false\n' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out exact merge base
+        if: steps.scope.outputs.needed == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.scope.outputs.baseline }}
+          path: baseline
+          persist-credentials: false
+      - name: Set up Node.js
+        if: steps.scope.outputs.needed == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install comparator and Chromium
+        if: steps.scope.outputs.needed == 'true'
+        working-directory: candidate
+        run: |
+          npm ci --prefix scripts/dependency-guard --ignore-scripts --no-audit --no-fund
+          scripts/dependency-guard/node_modules/.bin/playwright install --with-deps chromium
+      - name: Test comparator
+        if: steps.scope.outputs.needed == 'true'
+        working-directory: candidate
+        run: node --test scripts/dependency-guard/compare.test.mjs
+      - name: Build baseline
+        if: steps.scope.outputs.needed == 'true'
+        working-directory: baseline
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Build candidate
+        if: steps.scope.outputs.needed == 'true'
+        working-directory: candidate
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Compare built site
+        if: steps.scope.outputs.needed == 'true'
+        run: node candidate/scripts/dependency-guard/compare.mjs baseline/dist candidate/dist "${RUNNER_TEMP}/nawo-dependency-report"
+      - name: Upload comparison evidence
+        if: always() && steps.scope.outputs.needed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-guard
+          path: ${{ runner.temp }}/nawo-dependency-report
+          if-no-files-found: ignore
+          retention-days: 14
