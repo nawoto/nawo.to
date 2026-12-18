@@ -85,14 +85,34 @@ jobs:
           github_token: ${{ github.token }}
           publish_dir: ${{ runner.temp }}/pages-site
           force_orphan: true
+          full_commit_message: Publish nawo.to ${{ github.sha }} (run ${{ github.run_id }}/${{ github.run_attempt }})
       - name: Record branch publication
-        run: bash scripts/production-release/event.sh published 1
+        id: publication
+        continue-on-error: true # Evidence failure must not skip live verification.
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin refs/heads/gh-pages
+          pages_sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+          [[ "$(git show -s --format=%s "$pages_sha")" == "Publish nawo.to $GITHUB_SHA (run $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT)" ]]
+          artifact="$RUNNER_TEMP/pages-site"
+          jq -e --arg sha "$GITHUB_SHA" '.repository == "nawoto/nawo.to" and .sha == $sha' "$artifact/factory-release.json" >/dev/null
+          for file in CNAME factory-release.json index.html about/index.html sitemap-index.xml; do
+            git show "$pages_sha:$file" | cmp "$artifact/$file" -
+          done
+          bash scripts/production-release/event.sh published 1 "$pages_sha"
+          echo "pages_sha=$pages_sha" >> "$GITHUB_OUTPUT"
       - name: Check live routes and exact release marker
         id: smoke
         run: node scripts/production-release/live.mjs verify-release "$RUNNER_TEMP/pages-site" "$GITHUB_SHA"
       - name: Record successful release
+        env:
+          PAGES_SHA: ${{ steps.publication.outputs.pages_sha }}
         run: |
-          bash scripts/production-release/event.sh production_verified 1
+          if [[ -n "$PAGES_SHA" ]]; then
+            bash scripts/production-release/event.sh production_verified 1 "$PAGES_SHA"
+          else
+            echo '::warning::Live release verified, but the corresponding Pages commit could not be recorded.'
+          fi
           echo 'Verified live home, About, sitemap, and exact release marker.' >> "$GITHUB_STEP_SUMMARY"
       - name: Record unresolved release
         if: failure()
