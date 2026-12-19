@@ -21,3 +21,8 @@ updates:
       npm-dependencies:
         patterns:
           - '*'
+        exclude-patterns:
+          - '@types/node'
+          - 'eslint-config-prettier'
+          - 'jscpd'
+          - 'prettier'
